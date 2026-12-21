@@ -142,7 +142,7 @@ export default async function TeamPage({ params }: Props) {
   // Keeper display logic:
   // - Before Mar 23 draft: show suggested/confirmed 2026 keepers (from overrides or algorithm)
   // - Mar 23 – Oct 1: show actual 2026 keepers from ESPN roster data
-  // - After Oct 1 (offseason): show suggested 2027 keepers based on 2026 season stats
+  // - After Oct 1 (offseason): show suggested 2027 keepers from the 2026 roster, ranked by 2027 projections
   const keeperDeadline = KEEPER_DEADLINE;
   const seasonEnd2026 = SEASON_END;
   const now = new Date();
@@ -711,12 +711,12 @@ export default async function TeamPage({ params }: Props) {
               </div>
             )}
             {suggestedKeepers.length > 0 && (() => {
-              const totalProjFP = suggestedKeepers.reduce((sum, p) => sum + Math.round(p.projectedFP2026 ?? 0), 0);
+              const totalProjFP = suggestedKeepers.reduce((sum, p) => sum + Math.round(p.projectedFP ?? 0), 0);
               return (
               <div>
                 <div className="mb-4">
                   <h2 className="text-2xl font-bold text-gray-900 mb-1">{showSuggested2027 ? 'Suggested 2027 Keepers' : (keeperOverrides as Record<string, string[]>)[String(id)] ? '2026 Keepers' : 'Suggested 2026 Keepers'}</h2>
-                  <p className="text-xs text-gray-600 uppercase tracking-wide">{showSuggested2027 ? 'Ranked by 2026 season stats' : (keeperOverrides as Record<string, string[]>)[String(id)] ? 'Confirmed keepers' : 'Ranked by projected 2026 fantasy points'}</p>
+                  <p className="text-xs text-gray-600 uppercase tracking-wide">{showSuggested2027 ? 'Ranked by projected 2027 fantasy points' : (keeperOverrides as Record<string, string[]>)[String(id)] ? 'Confirmed keepers' : 'Ranked by projected 2026 fantasy points'}</p>
                 </div>
                 <div className="flex flex-col gap-2">
                   {suggestedKeepers.map((p, i) => (
@@ -743,7 +743,7 @@ export default async function TeamPage({ params }: Props) {
                         </p>
                       </div>
                       <span className="text-sm font-bold text-indigo-600 flex-shrink-0">
-                        {Math.round(p.projectedFP2026!).toLocaleString()} proj
+                        {Math.round(p.projectedFP!).toLocaleString()} proj
                       </span>
                     </div>
                   ))}
@@ -802,7 +802,7 @@ export default async function TeamPage({ params }: Props) {
                 playerId: k.playerId || k.playerName,
                 playerName: k.playerName,
                 position: k.position,
-                totalPoints: k.projectedFP2026 ?? 0,
+                totalPoints: k.projectedFP ?? 0,
                 photoUrl: k.photoUrl,
               }));
           const hasRoster = rosterPlayers.length > 0;

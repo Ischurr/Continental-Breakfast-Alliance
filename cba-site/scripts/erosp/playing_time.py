@@ -29,6 +29,7 @@ def estimate_hitter_playing_time(
     batting_by_year: Dict,
     current_season_year: int,
     steamer_pa_map: Optional[Dict[int, float]] = None,
+    in_season: bool = False,
 ) -> pd.DataFrame:
     """
     Returns DataFrame (same index as talent_df) with columns:
@@ -88,7 +89,8 @@ def estimate_hitter_playing_time(
     # The prior code estimated team_games as player_games / DEFAULT_P_PLAY_HITTER, which
     # is circular and always returned DEFAULT_P_PLAY_HITTER (0.92) regardless of actual role.
     # Now uses actual team games played (max G among all players on the same team in YTD data).
-    if current_season_year in batting_by_year:
+    # Skipped in the offseason: last year's missed games aren't next year's playing time.
+    if in_season and current_season_year in batting_by_year:
         cur_df = batting_by_year[current_season_year]
         # Pre-compute actual team games played per MLB team (team_norm matches mlb_team)
         team_max_games: Dict[str, float] = {}
@@ -463,7 +465,8 @@ def build_playing_time(
     if not hitter_talent_df.empty:
         ht = estimate_hitter_playing_time(
             hitter_talent_df, batting_by_year,
-            current_season_year, steamer_pa_map
+            current_season_year, steamer_pa_map,
+            in_season=(current_season_year == target_season),
         )
         ht["player_type"]    = "hitter"
         ht["is_sp"]          = False

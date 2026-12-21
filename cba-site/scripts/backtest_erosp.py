@@ -45,7 +45,7 @@ from erosp.config import (
 )
 from erosp.ingest import (
     fetch_id_map, fetch_player_info,
-    fetch_batting_stats, fetch_pitching_stats,
+    fetch_batting_stats, fetch_pitching_stats, season_id_map,
     fetch_statcast_xwoba, fetch_sprint_speed,
     fetch_schedule_summary,
     build_name_to_mlbam_from_chadwick,
@@ -102,8 +102,8 @@ print()
 # ---------------------------------------------------------------------------
 print("─── Step 2: Batting statistics ──────────────────────────────────")
 batting_by_year = fetch_batting_stats(HISTORICAL_YEARS, min_pa=100)
-if not batting_by_year:
-    print("ERROR: No batting data fetched. Exiting.")
+if Y1 not in batting_by_year:
+    print(f"ERROR: No {Y1} batting data fetched. Exiting.")
     sys.exit(1)
 print()
 
@@ -113,9 +113,13 @@ print()
 # ---------------------------------------------------------------------------
 print("─── Step 3: Pitching statistics ─────────────────────────────────")
 pitching_by_year = fetch_pitching_stats(HISTORICAL_YEARS, min_ip=20)
+if Y1 not in pitching_by_year:
+    print(f"ERROR: No {Y1} pitching data. Exiting.")
+    sys.exit(1)
 # Fix 2: fetch extra years (y4, y5) for extended pitcher lookback
 pitcher_extra = fetch_pitching_stats(PITCHER_EXTRA_YEARS, min_ip=20)
 pitching_by_year.update(pitcher_extra)
+fg_to_mlbam.update(season_id_map(batting_by_year, pitching_by_year))
 extra_rows = sum(len(v) for v in pitcher_extra.values())
 print(f"  Extra pitcher years ({Y4}, {Y5}): {extra_rows:,} entries fetched.")
 print()

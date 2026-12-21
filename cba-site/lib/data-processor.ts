@@ -6,6 +6,7 @@ import season2024 from '../data/historical/2024.json';
 import season2025 from '../data/historical/2025.json';
 import season2026raw from '../data/current/2026.json';
 import projections2026 from '../data/projections/2026.json';
+import projections2027 from '../data/projections/2027.json';
 import keeperOverrides from '../data/keeper-overrides.json';
 import historicalKeeperOverrides from '../data/historical-keeper-overrides.json';
 
@@ -411,6 +412,23 @@ export function getTopMatchupOfWeek() {
   };
 }
 
+interface PlayerProjection {
+  playerName: string;
+  mlbamId: number | null;
+  position: string | null;
+  age: number | null;
+  projectedFP: number | null;
+  percentile: number | null;
+}
+
+// Projections by target season. Add the next season's file here each November.
+const PROJECTIONS_BY_YEAR: Record<number, PlayerProjection[]> = {
+  2026: projections2026.players as PlayerProjection[],
+  2027: projections2027.players as PlayerProjection[],
+};
+
+const isPitcher = (position: string | null | undefined) => /^(P|SP|RP)$/.test(position ?? '');
+
 // Returns suggested keepers for a team based on prior season roster ranked by next-year projected FP.
 // rosterYear=2025 → suggests 2026 keepers (uses overrides if set); rosterYear=2026 → suggests 2027 keepers (no overrides).
 export function getSuggestedKeepers(teamId: number, limit = 7, rosterYear = 2025) {
@@ -425,19 +443,23 @@ export function getSuggestedKeepers(teamId: number, limit = 7, rosterYear = 2025
       ? `https://img.mlbstatic.com/mlb-photos/image/upload/d_people:generic:headshot:67:current.png/w_213,q_auto:best/v1/people/${mlbamId}/headshot/67/current`
       : '';
 
-  // Build a name-lookup map from projections (case-insensitive, normalized)
-  const projMap = new Map<string, { projectedFP: number; position: string; age: number | null; percentile: number | null; mlbamId: number | null }>();
-  for (const p of projections2026.players) {
-    if (p.projectedFP !== null) {
-      projMap.set(normalizeName(p.playerName), {
-        projectedFP: p.projectedFP,
-        position: p.position ?? '',
-        age: p.age,
-        percentile: p.percentile,
-        mlbamId: (p as { mlbamId?: number }).mlbamId ?? null,
-      });
+  // Name lookup into the projections for the season being kept for. Some names have several
+  // entries (two-way players, two players named Max Muncy): match hitter/pitcher, then take the best.
+  const projections = PROJECTIONS_BY_YEAR[rosterYear + 1] ?? [];
+  const projMap = new Map<string, PlayerProjection & { projectedFP: number }>();
+  for (const p of projections) {
+    if (p.projectedFP === null) continue;
+    const key = `${normalizeName(p.playerName)}|${isPitcher(p.position)}`;
+    const existing = projMap.get(key);
+    if (!existing || p.projectedFP > existing.projectedFP) {
+      projMap.set(key, { ...p, projectedFP: p.projectedFP });
     }
   }
+  const findProjection = (name: string, position?: string) => {
+    const hitter = projMap.get(`${normalizeName(name)}|false`);
+    const pitcher = projMap.get(`${normalizeName(name)}|true`);
+    return isPitcher(position) ? pitcher ?? hitter : hitter ?? pitcher;
+  };
 
   // Manual overrides only apply when suggesting 2026 keepers (rosterYear=2025)
   const overrides = rosterYear === 2025 ? (keeperOverrides as Record<string, string[]>)[String(teamId)] : undefined;
@@ -445,15 +467,15 @@ export function getSuggestedKeepers(teamId: number, limit = 7, rosterYear = 2025
     const rosterMap = new Map(roster.players.map(p => [normalizeName(p.playerName), p]));
     return overrides.slice(0, limit).map(name => {
       const rp = rosterMap.get(normalizeName(name));
-      const proj = projMap.get(normalizeName(name));
+      const proj = findProjection(name, rp?.position);
       return {
         playerId: rp?.playerId ?? '',
         playerName: name,
         position: rp?.position ?? proj?.position ?? '?',
         photoUrl: rp?.photoUrl || mlbPhotoUrl(proj?.mlbamId),
         keeperValue: rp?.keeperValue ?? 0,
-        totalPoints2025: rp?.totalPoints ?? null,
-        projectedFP2026: proj?.projectedFP ?? null,
+        priorSeasonPoints: rp?.totalPoints ?? null,
+        projectedFP: proj?.projectedFP ?? null,
         age: proj?.age ?? null,
         percentile: proj?.percentile ?? null,
       };
@@ -462,21 +484,21 @@ export function getSuggestedKeepers(teamId: number, limit = 7, rosterYear = 2025
 
   return roster.players
     .map(p => {
-      const proj = projMap.get(normalizeName(p.playerName));
+      const proj = findProjection(p.playerName, p.position);
       return {
         playerId: p.playerId,
         playerName: p.playerName,
         position: p.position,
         photoUrl: p.photoUrl || mlbPhotoUrl(proj?.mlbamId),
         keeperValue: p.keeperValue ?? 0,
-        totalPoints2025: p.totalPoints,
-        projectedFP2026: proj?.projectedFP ?? null,
+        priorSeasonPoints: p.totalPoints,
+        projectedFP: proj?.projectedFP ?? null,
         age: proj?.age ?? null,
         percentile: proj?.percentile ?? null,
       };
     })
-    .filter(p => p.projectedFP2026 !== null)
-    .sort((a, b) => (b.projectedFP2026 ?? 0) - (a.projectedFP2026 ?? 0))
+    .filter(p => p.projectedFP !== null)
+    .sort((a, b) => (b.projectedFP ?? 0) - (a.projectedFP ?? 0))
     .slice(0, limit);
 }
 

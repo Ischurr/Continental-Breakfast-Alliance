@@ -25,7 +25,7 @@ data/
   historical/2022-2025.json  # Completed seasons (static)
   current/2026.json          # Live season (updated via fetch-current script)
   current/free-agents.json   # Updated via fetch-free-agents script
-  projections/2026.json      # Shape is { players: [...] }, NOT a plain array
+  projections/{year}.json    # Written by generate_projections.py. Shape is { players: [...] }, NOT a plain array
   erosp/latest.json          # Daily EROSP projections (1,750 players)
   fantasy/schedule-2026.json # Week-boundary map (Week 1 = 12 days, etc.)
 scripts/          # Node/tsx scripts for ESPN data sync + newsletter
@@ -84,7 +84,7 @@ npx tsx scripts/editorial-dump.ts  # Editorial brief: team standings, player sta
 |---|---|---|
 | `update-stats.yml` | Daily 5:30 AM EST | ESPN standings/rosters/free agents + weekly scores |
 | `update-erosp.yml` | Daily 6:00 AM EST | EROSP projections + IL/injury map |
-| `update-projections.yml` | Mondays 3:00 AM EST | FanGraphs projections regeneration |
+| `update-projections.yml` | Mondays 3:00 AM EST | Next-season projections (`generate_projections.py`) → CSV + `data/projections/{year}.json` |
 | `update-rosters.yml` | Every 3 days | ESPN position eligibility refresh |
 | `update-win-probability.yml` | Daily 10 PM EST + Mon 7 AM EST | Monte Carlo win probability |
 | `update-injury-status.yml` | 4x daily (9am/1pm/5pm/9pm EST) | Patch IL + injury news into latest.json |
@@ -130,6 +130,12 @@ npx tsx scripts/editorial-dump.ts  # Editorial brief: team standings, player sta
 - **Week advance logic**: find highest week with activity → if all matchups in it have `winner !== undefined` → advance to next week
 - **Week 1 known lengths**: `{ 2022:9, 2023:11, 2024:5, 2025:4 }` days — used to normalize xW-L scores
 
+### Projections & keepers
+- Season stats come from the **MLB Stats API** (`scripts/erosp/mlb_stats.py`), not FanGraphs: pybaseball's leaderboards returned nothing for 2026 without raising
+- League scoring lives only in `scripts/erosp/config.py` (`SCORING`); both projection pipelines use it
+- Projection scripts exit with an error if last season's stats are missing, rather than using older years
+- Each November, add the new year's file to `PROJECTIONS_BY_YEAR` in `lib/data-processor.ts`
+
 ### EROSP / FA
 - **`is_fa` flag is unreliable** — marks ~1,492 players as FA (all non-rostered MLB). Use `data/current/free-agents.json` names as authoritative filter
 - **`free-agents.json` in-season**: excludes 0-pt players (suspended/injured/no AB yet); preseason sorts by `percentOwned` instead
@@ -162,7 +168,7 @@ Python pipeline at `scripts/erosp/` + `scripts/compute_erosp.py`. Daily cron wri
 | Module | Purpose |
 |--------|---------|
 | `config.py` | League constants: scoring weights, roster slots, park factors, blend weights |
-| `ingest.py` | Data fetching: pybaseball stats, Statcast xwOBA, ESPN rosters, Chadwick ID mapping, active 40-man filter |
+| `ingest.py` | Data fetching: MLB Stats API season stats, Statcast xwOBA, ESPN rosters, Chadwick ID mapping, active 40-man filter |
 | `talent.py` | 3-year weighted blend (0.60/0.25/0.15), age curve, xwOBA adjustment, YTD in-season blend |
 | `playing_time.py` | Hitter p_play, SP rotation tiers (32/15/8/3 starts by quality), RP appearance rate + closer detection |
 | `projection.py` | Per-PA/per-start/per-appearance FP → daily EV → EROSP_raw |

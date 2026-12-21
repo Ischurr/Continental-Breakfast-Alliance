@@ -49,17 +49,17 @@ from erosp.config import (
 )
 from erosp.ingest import (
     fetch_id_map, fetch_player_info,
-    fetch_batting_stats, fetch_pitching_stats,
+    fetch_batting_stats, fetch_pitching_stats, season_id_map,
     fetch_statcast_xwoba, fetch_sprint_speed,
     fetch_schedule_summary,
     fetch_injured_players,
     fetch_active_40man_mlbam_ids,
     fetch_active_40man_team_map,
-    fetch_mlb_ytd_pitcher_gs,
     load_espn_data,
     build_name_to_mlbam, build_name_to_mlbam_from_chadwick,
     build_fangraphs_to_mlbam, espn_name_to_mlbam,
 )
+from erosp.mlb_stats import steamer_by_id
 from erosp.talent import estimate_hitter_talent, estimate_pitcher_talent, LG_AVG_PITCH, PITCH_RATE_COLS
 from erosp.playing_time import build_playing_time
 from erosp.projection import compute_all_erosp_raw, fp_per_pa as _fp_per_pa, fp_per_start as _fp_per_start
@@ -131,8 +131,8 @@ if SEASON_STARTED:
     cur_bat = fetch_batting_stats([TARGET_SEASON], min_pa=10)
     batting_by_year.update(cur_bat)
 
-if not batting_by_year:
-    print("ERROR: No batting data. Exiting.")
+if Y1 not in batting_by_year:
+    print(f"ERROR: No {Y1} batting data. Exiting.")
     sys.exit(1)
 print()
 
@@ -142,19 +142,16 @@ print()
 # ---------------------------------------------------------------------------
 print("─── Step 3: Pitching statistics ─────────────────────────────────")
 pitching_by_year = fetch_pitching_stats(HISTORICAL_YEARS, min_ip=20)
+if Y1 not in pitching_by_year:
+    print(f"ERROR: No {Y1} pitching data. Exiting.")
+    sys.exit(1)
 if SEASON_STARTED:
     cur_pit = fetch_pitching_stats([TARGET_SEASON], min_ip=5)
     pitching_by_year.update(cur_pit)
-    # Fix L: MLB Stats API fallback when FanGraphs is unavailable (403).
-    # Provides GS/IP/rate stats so Fix H (YTD start-pace anchor) and Fix K (RP anchor) can fire.
-    if TARGET_SEASON not in pitching_by_year:
-        mlbam_to_fg = {v: k for k, v in fg_to_mlbam.items()}
-        mlb_ytd_df = fetch_mlb_ytd_pitcher_gs(TARGET_SEASON, mlbam_to_fg)
-        if not mlb_ytd_df.empty:
-            pitching_by_year[TARGET_SEASON] = mlb_ytd_df
 # Fix 2: fetch extra years (y4, y5) for extended pitcher lookback
 pitcher_extra = fetch_pitching_stats(PITCHER_EXTRA_YEARS, min_ip=20)
 pitching_by_year.update(pitcher_extra)
+fg_to_mlbam.update(season_id_map(batting_by_year, pitching_by_year))
 extra_rows = sum(len(v) for v in pitcher_extra.values())
 print(f"  Extra pitcher years ({Y4}, {Y5}): {extra_rows:,} entries fetched.")
 print()
@@ -324,13 +321,8 @@ try:
         if proj_data and isinstance(proj_data, list) and len(proj_data) > 50:
             proj_df = pd.DataFrame(proj_data)
             if "PA" in proj_df.columns and "playerid" in proj_df.columns:
-                proj_df["playerid"] = pd.to_numeric(proj_df["playerid"], errors="coerce")
-                proj_df["PA"]       = pd.to_numeric(proj_df["PA"], errors="coerce")
-                steamer_pa_map = dict(
-                    zip(proj_df["playerid"].dropna().astype(int),
-                        proj_df["PA"].fillna(0))
-                )
-                print(f"  Steamer PA projections: {len(steamer_pa_map):,} players.")
+                steamer_pa_map = steamer_by_id(proj_df, "PA")
+                print(f"  Steamer PA projections: {len(proj_df):,} players.")
 except Exception as exc:
     print(f"  Steamer projections unavailable ({exc}); using defaults.")
 
@@ -350,13 +342,9 @@ try:
         if pit_data and isinstance(pit_data, list) and len(pit_data) > 50:
             pit_df = pd.DataFrame(pit_data)
             if "GS" in pit_df.columns and "IP" in pit_df.columns and "playerid" in pit_df.columns:
-                pit_df["playerid"] = pd.to_numeric(pit_df["playerid"], errors="coerce")
-                pit_df["GS"]       = pd.to_numeric(pit_df["GS"],       errors="coerce")
-                pit_df["IP"]       = pd.to_numeric(pit_df["IP"],       errors="coerce")
-                valid_pit = pit_df.dropna(subset=["playerid", "GS"])
-                steamer_gs_map = dict(zip(valid_pit["playerid"].astype(int), valid_pit["GS"].fillna(0)))
-                steamer_ip_map = dict(zip(valid_pit["playerid"].astype(int), valid_pit["IP"].fillna(0)))
-                print(f"  Steamer GS/IP projections: {len(steamer_gs_map):,} pitchers.")
+                steamer_gs_map = steamer_by_id(pit_df, "GS")
+                steamer_ip_map = steamer_by_id(pit_df, "IP")
+                print(f"  Steamer GS/IP projections: {len(pit_df):,} pitchers.")
 except Exception as exc:
     print(f"  Steamer pitcher projections unavailable ({exc}); using rotation heuristic.")
 

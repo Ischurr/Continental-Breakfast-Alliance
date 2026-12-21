@@ -16,7 +16,7 @@ Requirements:
     pip install pybaseball pandas numpy matplotlib requests
 """
 
-import os
+import json
 import sys
 import time
 import datetime
@@ -37,7 +37,6 @@ except ImportError:
 try:
     import pybaseball
     from pybaseball import (
-        batting_stats,
         statcast_batter_expected_stats,
         statcast_sprint_speed,
         chadwick_register,
@@ -46,6 +45,8 @@ try:
 except ImportError:
     print("ERROR: pybaseball not installed. Run: pip install pybaseball pandas numpy")
     sys.exit(1)
+
+from erosp.mlb_stats import fetch_season_stats, season_points, steamer_by_id
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -77,18 +78,7 @@ print(f"{'='*65}\n")
 # CONFIGURATION
 # ──────────────────────────────────────────────────────────────────────────────
 
-# Fantasy scoring weights — adjust here without touching core logic
-SCORING = {
-    "single":      1.0,
-    "double":      2.0,
-    "triple":      3.0,
-    "home_run":    4.0,
-    "rbi":         1.0,
-    "run":         1.0,
-    "stolen_base": 2.0,
-    "walk":        1.0,
-    "strikeout":  -0.5,
-}
+# League scoring lives in erosp/config.py (SCORING) and is applied by season_points().
 
 # 5-year regressed park factors (runs). 1.00 = neutral.
 # Source: Fangraphs Park Factors (2024 data, most recent available)
@@ -113,21 +103,8 @@ TEAM_NORMALIZE = {
     "SDP": "SD",  "TBR": "TB",  "ANA": "LAA",
 }
 
-# Pitcher fantasy scoring — adjust to match your league settings
-PITCHER_SCORING = {
-    "strikeout":      2.0,
-    "inning_pitched": 3.0,   # per full inning pitched
-    "walk":          -1.0,
-    "hit_allowed":   -1.0,
-    "earned_run":    -2.0,
-    "win":            5.0,
-    "save":           5.0,
-}
-
-LEAGUE_AVG_FP       = 260.0  # Approximate average fantasy points for a qualified batter
-LEAGUE_AVG_PITCH_FP = 280.0  # Approximate average fantasy points for a qualified pitcher
-MIN_PA  = 200                # Minimum PA qualifier for batting_stats() pull
-MIN_IP  = 30                 # Minimum IP qualifier for pitching_stats() pull
+MIN_PA  = 200                # Minimum PA to be projected as a hitter
+MIN_IP  = 30                 # Minimum IP to be projected as a pitcher
 
 # ──────────────────────────────────────────────────────────────────────────────
 # PATHS
@@ -175,56 +152,6 @@ def normalize_team(team_raw) -> str:
     return TEAM_NORMALIZE.get(t, t)
 
 
-def calc_fantasy_points(df: pd.DataFrame) -> pd.Series:
-    """Compute fantasy points row-by-row from standard batting columns."""
-    h   = pd.to_numeric(df.get("H",  0), errors="coerce").fillna(0)
-    d   = pd.to_numeric(df.get("2B", 0), errors="coerce").fillna(0)
-    t   = pd.to_numeric(df.get("3B", 0), errors="coerce").fillna(0)
-    hr  = pd.to_numeric(df.get("HR", 0), errors="coerce").fillna(0)
-    rbi = pd.to_numeric(df.get("RBI",0), errors="coerce").fillna(0)
-    r   = pd.to_numeric(df.get("R",  0), errors="coerce").fillna(0)
-    sb  = pd.to_numeric(df.get("SB", 0), errors="coerce").fillna(0)
-    bb  = pd.to_numeric(df.get("BB", 0), errors="coerce").fillna(0)
-    # pybaseball uses 'SO' in most versions; fall back to 'K'
-    so_col = "SO" if "SO" in df.columns else "K"
-    so  = pd.to_numeric(df.get(so_col, 0), errors="coerce").fillna(0)
-
-    singles = (h - d - t - hr).clip(lower=0)
-
-    return (
-        singles * SCORING["single"]      +
-        d       * SCORING["double"]      +
-        t       * SCORING["triple"]      +
-        hr      * SCORING["home_run"]    +
-        rbi     * SCORING["rbi"]         +
-        r       * SCORING["run"]         +
-        sb      * SCORING["stolen_base"] +
-        bb      * SCORING["walk"]        +
-        so      * SCORING["strikeout"]
-    )
-
-
-def calc_pitcher_fantasy_points(df: pd.DataFrame) -> pd.Series:
-    """Compute fantasy points from standard pitching stat columns."""
-    ip  = pd.to_numeric(df.get("IP",  0), errors="coerce").fillna(0)
-    so_col = "SO" if "SO" in df.columns else "K"
-    so  = pd.to_numeric(df.get(so_col, 0), errors="coerce").fillna(0)
-    bb  = pd.to_numeric(df.get("BB",  0), errors="coerce").fillna(0)
-    h   = pd.to_numeric(df.get("H",   0), errors="coerce").fillna(0)
-    er  = pd.to_numeric(df.get("ER",  0), errors="coerce").fillna(0)
-    w   = pd.to_numeric(df.get("W",   0), errors="coerce").fillna(0)
-    sv  = pd.to_numeric(df.get("SV",  0), errors="coerce").fillna(0)
-    return (
-        ip  * PITCHER_SCORING["inning_pitched"] +
-        so  * PITCHER_SCORING["strikeout"]      +
-        bb  * PITCHER_SCORING["walk"]           +
-        h   * PITCHER_SCORING["hit_allowed"]    +
-        er  * PITCHER_SCORING["earned_run"]     +
-        w   * PITCHER_SCORING["win"]            +
-        sv  * PITCHER_SCORING["save"]
-    )
-
-
 # ──────────────────────────────────────────────────────────────────────────────
 # STEP 1 — CHADWICK REGISTER (cross-ID mapping + birthdates)
 # ──────────────────────────────────────────────────────────────────────────────
@@ -243,7 +170,8 @@ id_map["key_mlbam"]     = pd.to_numeric(id_map["key_mlbam"],     errors="coerce"
 id_map = id_map.dropna(subset=["key_fangraphs", "key_mlbam"])
 id_map["key_fangraphs"] = id_map["key_fangraphs"].astype(int)
 id_map["key_mlbam"]     = id_map["key_mlbam"].astype(int)
-id_map = id_map.drop_duplicates(subset=["key_fangraphs"])
+id_map = id_map[id_map["key_fangraphs"] > 0].drop_duplicates(subset=["key_fangraphs"])
+mlbam_to_fg = dict(zip(id_map["key_mlbam"], id_map["key_fangraphs"]))
 print(f"  {len(id_map):,} player ID mappings loaded.\n")
 
 
@@ -307,60 +235,21 @@ def fetch_player_info(mlbam_ids: list[int]) -> pd.DataFrame:
 # ──────────────────────────────────────────────────────────────────────────────
 
 print("─── Step 2: Batting statistics ─────────────────────────────────")
-batting_by_year: dict[int, pd.DataFrame] = {}
-data_available_years: list[int] = []
 
-for year in HISTORICAL_YEARS:
-    print(f"  {year}:")
-    cache_path = CACHE_DIR / f"batting_stats_{year}.csv"
-    df = cached_fetch(cache_path, batting_stats, year, qual=MIN_PA, label=f"batting_stats({year})")
 
-    if df is None or df.empty:
-        print(f"    WARNING: No batting data for {year}. Skipping.")
-        continue
+def load_season(year: int, group: str, playing_time_col: str, minimum: int) -> pd.DataFrame:
+    df = fetch_season_stats(year, group, mlbam_to_fg)
+    if df.empty or not (df[playing_time_col] >= minimum).any():
+        # Never fall back to older seasons: stale projections look valid on the site.
+        print(f"\nERROR: No {group} stats for {year}. Exiting without writing projections.")
+        sys.exit(1)
+    df = df[df[playing_time_col] >= minimum].reset_index(drop=True)
+    df["fantasy_points"] = season_points(df, group)
+    print(f"  {year}: {len(df):,} qualified players loaded.")
+    return df
 
-    # Normalize column names (pybaseball versions can differ slightly)
-    df.columns = [c.strip() for c in df.columns]
 
-    required = ["Name", "IDfg", "Team", "G", "PA", "H", "2B", "3B",
-                "HR", "R", "RBI", "SB", "BB"]
-    missing = [c for c in required if c not in df.columns]
-    if missing:
-        print(f"    WARNING: Missing columns {missing} for {year}. Skipping.")
-        continue
-
-    df["IDfg"] = pd.to_numeric(df["IDfg"], errors="coerce")
-    df = df.dropna(subset=["IDfg"])
-    df["IDfg"] = df["IDfg"].astype(int)
-
-    # Pull wOBA (column name varies)
-    for woba_col in ["wOBA", "woba", "wOBA_x", "woba_x"]:
-        if woba_col in df.columns:
-            df["wOBA"] = pd.to_numeric(df[woba_col], errors="coerce")
-            break
-    else:
-        df["wOBA"] = np.nan
-
-    df["fantasy_points"] = calc_fantasy_points(df)
-    df["year"] = year
-    batting_by_year[year] = df
-    data_available_years.append(year)
-    print(f"    {len(df):,} qualified players loaded.")
-
-if not data_available_years:
-    print("\nERROR: No batting data could be loaded. Exiting.")
-    sys.exit(1)
-
-# If the most-recent year is unavailable, shift the Y1/Y2/Y3 references back
-if Y1 not in batting_by_year:
-    available = sorted(batting_by_year.keys(), reverse=True)
-    old_y1 = Y1
-    Y1 = available[0] if len(available) > 0 else None
-    Y2 = available[1] if len(available) > 1 else None
-    Y3 = available[2] if len(available) > 2 else None
-    print(f"\n  WARNING: {old_y1} data not available. Shifted references → {Y1}, {Y2}, {Y3}")
-    print(f"  NOTE: Output filename will reflect this (projections based on older data).\n")
-
+batting_by_year = {year: load_season(year, "hitting", "PA", MIN_PA) for year in HISTORICAL_YEARS}
 print()
 
 
@@ -489,13 +378,8 @@ try:
         if proj_data and isinstance(proj_data, list) and len(proj_data) > 50:
             proj_df = pd.DataFrame(proj_data)
             if "PA" in proj_df.columns and "playerid" in proj_df.columns:
-                proj_df["playerid"] = pd.to_numeric(proj_df["playerid"], errors="coerce")
-                proj_df["PA"]       = pd.to_numeric(proj_df["PA"],       errors="coerce")
-                proj_pa_map = dict(
-                    zip(proj_df["playerid"].dropna().astype(int),
-                        proj_df["PA"].fillna(0))
-                )
-                print(f"  Steamer projections loaded: {len(proj_pa_map):,} players.")
+                proj_pa_map = steamer_by_id(proj_df, "PA")
+                print(f"  Steamer projections loaded: {len(proj_df):,} players.")
             else:
                 raise ValueError("Expected columns (PA, playerid) not found in Steamer data.")
         else:
@@ -520,30 +404,23 @@ print()
 
 print("─── Step 7: Building master dataset ────────────────────────────")
 
-if Y1 not in batting_by_year:
-    print("ERROR: Primary year data missing. Cannot build projections.")
-    sys.exit(1)
-
 # Base = Y1 batting stats
 base = batting_by_year[Y1].copy()
 base = base.rename(columns={
     "fantasy_points": "fp_y1",
     "PA": "pa_y1",
     "Team": "team_y1",
-    "wOBA": "woba_y1",
 })
 
 # Merge Y2
 if Y2 and Y2 in batting_by_year:
-    y2 = (batting_by_year[Y2][["IDfg", "fantasy_points", "PA", "wOBA"]]
+    y2 = (batting_by_year[Y2][["IDfg", "fantasy_points", "PA"]]
           .rename(columns={"fantasy_points": "fp_y2",
-                            "PA": "pa_y2",
-                            "wOBA": "woba_y2"}))
+                            "PA": "pa_y2"}))
     base = base.merge(y2, on="IDfg", how="left")
 else:
     base["fp_y2"] = np.nan
     base["pa_y2"] = np.nan
-    base["woba_y2"] = np.nan
 
 # Merge Y3
 if Y3 and Y3 in batting_by_year:
@@ -554,49 +431,11 @@ else:
     base["fp_y3"] = np.nan
     base["pa_y3"] = np.nan
 
-# Add MLBAM ID from Chadwick
-base = base.merge(
-    id_map[["key_fangraphs", "key_mlbam"]],
-    left_on="IDfg", right_on="key_fangraphs",
-    how="left"
-)
-base["mlbam_id"] = pd.to_numeric(base["key_mlbam"], errors="coerce")
-
 def norm_name(s: str) -> str:
     """Normalize player name: collapse spaces after periods (e.g. 'J. T.' → 'J.T.')."""
     import re
     return re.sub(r'\.\s+', '.', str(s).strip())
 
-
-# Build a name→MLBAM map from Chadwick for use as a fallback when FG ID lookup fails.
-# Only include names that appear exactly once (avoids same-name collisions).
-_chad_nm = chad_raw[["name_first", "name_last", "key_mlbam"]].copy()
-_chad_nm = _chad_nm.dropna(subset=["name_first", "name_last", "key_mlbam"])
-_chad_nm["key_mlbam"] = pd.to_numeric(_chad_nm["key_mlbam"], errors="coerce")
-_chad_nm = _chad_nm.dropna(subset=["key_mlbam"])
-_chad_nm["key_mlbam"] = _chad_nm["key_mlbam"].astype(int)
-_chad_nm["full_name"] = _chad_nm.apply(
-    lambda r: norm_name(r["name_first"].strip() + " " + r["name_last"].strip()), axis=1)
-_nc = _chad_nm["full_name"].value_counts()
-chad_name_map = (_chad_nm[_chad_nm["full_name"].isin(_nc[_nc == 1].index)]
-                 .set_index("full_name")["key_mlbam"].to_dict())
-print(f"  Chadwick name-fallback map: {len(chad_name_map):,} unambiguous entries.\n")
-
-# Fallback: for players missing MLBAM ID (FG ID not yet in Chadwick, key_fangraphs=-1),
-# resolve via name lookup. Shared by batter and pitcher sections.
-missing_mask = base["mlbam_id"].isna()
-if missing_mask.any():
-    n_resolved = 0
-    for idx in base[missing_mask].index:
-        player_name = norm_name(str(base.at[idx, "Name"]))
-        if player_name in chad_name_map:
-            base.at[idx, "mlbam_id"] = chad_name_map[player_name]
-            n_resolved += 1
-    if n_resolved:
-        print(f"  Name-based Chadwick fallback: resolved MLBAM IDs for {n_resolved} players.")
-    still_missing = base["mlbam_id"].isna().sum()
-    if still_missing:
-        print(f"  {still_missing} players still have no MLBAM ID after name fallback.")
 
 # Fetch birth dates + position from MLB Stats API
 print("  Fetching player info (birth dates + positions)…")
@@ -679,9 +518,9 @@ print(f"  Age range: {base['age'].min():.0f}–{base['age'].max():.0f}  "
 
 # ──────────────────────────────────────────────────────────────────────────────
 # STEP 8b — ESPN ACTUAL POINTS OVERRIDE
-# Replace FanGraphs-recalculated fp_y1/fp_y2/fp_y3 with ESPN's actual league
+# Replace recalculated fp_y1/fp_y2/fp_y3 with ESPN's actual league
 # fantasy points for rostered players. This captures scoring categories
-# (HBP, etc.) and stat-tracking differences that the FanGraphs recalc misses.
+# (HBP, etc.) and stat-tracking differences that the recalc misses.
 # ──────────────────────────────────────────────────────────────────────────────
 
 print("─── Step 8b: ESPN actual points override ─────────────────────")
@@ -689,16 +528,19 @@ print("─── Step 8b: ESPN actual points override ────────�
 HIST_DIR = SCRIPT_DIR.parent / "data" / "historical"
 
 def load_espn_points(year) -> dict:
-    """Return {normalized_name: total_points} from a historical JSON file."""
+    """Return {normalized_name: total_points} for rostered hitters in one season."""
     path = HIST_DIR / f"{year}.json"
+    if not path.exists():  # most recent season, before it is archived
+        path = HIST_DIR.parent / "current" / f"{year}.json"
     if not path.exists():
         return {}
-    import json
     with open(path) as f:
         data = json.load(f)
     points = {}
     for roster in data.get("rosters", []):
         for player in roster.get("players", []):
+            if player.get("position") in ("SP", "RP"):
+                continue
             name = norm_name(player.get("playerName", ""))
             tp = player.get("totalPoints")
             if name and tp is not None and float(tp) > 0:
@@ -712,9 +554,10 @@ for col, year in [("fp_y1", Y1), ("fp_y2", Y2), ("fp_y3", Y3)]:
         continue
     espn_pts = load_espn_points(year)
     if not espn_pts:
-        print(f"  {year}: no ESPN historical file found, keeping FanGraphs values.")
+        print(f"  {year}: no ESPN season file found, keeping recalculated values.")
         continue
-    mask = base["_norm_name"].isin(espn_pts)
+    # Two MLB players can share a name (e.g. Max Muncy); keep the recalc for those.
+    mask = base["_norm_name"].isin(espn_pts) & ~base["_norm_name"].duplicated(keep=False)
     base.loc[mask, col] = base.loc[mask, "_norm_name"].map(espn_pts)
     print(f"  {year} (fp_{col[-2:]}): overrode {mask.sum()} players with ESPN actual points.")
 
@@ -727,17 +570,13 @@ print()
 
 print("─── Step 9: Weighted historical fantasy points ───────────────")
 
-def weighted_fp(row, pa_baseline=None) -> float:
-    # When pa_baseline is set (batters: 600 PA), normalize each year's FP to
-    # that rate so partial seasons (injuries, late callups, rookie debuts) aren't
-    # penalized vs. full seasons. PlayingTimeMod in Step 10 then scales the result
-    # back to projected PA. Pitchers pass pa_baseline=None (no normalization) since
-    # their pa_y1/pa_y2 fields hold IP, not plate appearances.
+def weighted_fp(row, pa_baseline, league_avg) -> float:
+    # Normalize each year's FP to a full-season baseline (600 PA, or IP for
+    # pitchers) so partial seasons aren't penalized; PlayingTimeMod scales the
+    # result back to projected playing time. pa_y* holds IP for pitchers.
     def pa_normalize(fp, pa):
-        if pd.isna(fp) or fp <= 0:
+        if pd.isna(fp) or pd.isna(pa) or pa <= 0:
             return np.nan
-        if pa_baseline is None or pd.isna(pa) or pa <= 0:
-            return fp
         return fp * (pa_baseline / pa)
 
     y1 = pa_normalize(row.get("fp_y1"), row.get("pa_y1"))
@@ -759,11 +598,12 @@ def weighted_fp(row, pa_baseline=None) -> float:
     elif n == 1:
         val = y1 if has[0] else (y2 if has[1] else y3)
         # 15% regression toward league average for limited sample
-        return val * 0.85 + LEAGUE_AVG_FP * 0.15
+        return val * 0.85 + league_avg * 0.15
     else:
         return np.nan
 
-base["WeightedBase"] = base.apply(lambda row: weighted_fp(row, pa_baseline=600), axis=1)
+hitter_avg = (base["fp_y1"].sum() / base["pa_y1"].sum()) * 600
+base["WeightedBase"] = base.apply(lambda row: weighted_fp(row, 600, hitter_avg), axis=1)
 before = len(base)
 base = base.dropna(subset=["WeightedBase"])
 print(f"  {len(base):,} players with valid weighted base "
@@ -793,18 +633,13 @@ def xwoba_adjustment(row) -> float:
     adj, w_sum = 0.0, 0.0
 
     xw1 = row.get("xwoba_y1", np.nan)
-    # Prefer Baseball Savant's wOBA; fall back to Fangraphs wOBA
     w1  = row.get("woba_savant_y1", np.nan)
-    if pd.isna(w1):
-        w1 = row.get("woba_y1", np.nan)
     if pd.notna(xw1) and pd.notna(w1) and w1 > 0:
         adj   += 0.6 * (xw1 - w1)
         w_sum += 0.6
 
     xw2 = row.get("xwoba_y2", np.nan)
     w2  = row.get("woba_savant_y2", np.nan)
-    if pd.isna(w2):
-        w2 = row.get("woba_y2", np.nan)
     if pd.notna(xw2) and pd.notna(w2) and w2 > 0:
         adj   += 0.4 * (xw2 - w2)
         w_sum += 0.4
@@ -865,143 +700,95 @@ print(f"  Projections complete: {len(base):,} batters.\n")
 
 print("─── Step 11b: Pitcher projections ───────────────────────────────")
 
-try:
-    from pybaseball import pitching_stats
-    pitch_by_year: dict[int, pd.DataFrame] = {}
-    for year in HISTORICAL_YEARS:
-        print(f"  {year}:")
-        cache_path = CACHE_DIR / f"pitching_stats_{year}.csv"
-        df = cached_fetch(cache_path, pitching_stats, year, qual=MIN_IP, label=f"pitching_stats({year})")
-        if df is None or df.empty:
-            print(f"    WARNING: No pitching data for {year}.")
-            continue
-        df.columns = [c.strip() for c in df.columns]
-        df["IDfg"] = pd.to_numeric(df.get("IDfg", pd.Series(dtype=float)), errors="coerce")
-        df = df.dropna(subset=["IDfg"])
-        df["IDfg"] = df["IDfg"].astype(int)
-        df["fantasy_points"] = calc_pitcher_fantasy_points(df)
-        df["year"] = year
-        pitch_by_year[year] = df
-        print(f"    {len(df):,} qualified pitchers loaded.")
+pitch_by_year = {year: load_season(year, "pitching", "IP", MIN_IP) for year in HISTORICAL_YEARS}
 
-    if pitch_by_year and Y1 in pitch_by_year:
-        # Build pitcher base dataset
-        pb = pitch_by_year[Y1].copy()
-        pb = pb.rename(columns={"fantasy_points": "fp_y1", "IP": "pa_y1", "Team": "team_y1"})
-        if Y2 and Y2 in pitch_by_year:
-            py2 = pitch_by_year[Y2][["IDfg", "fantasy_points", "IP"]].rename(
-                columns={"fantasy_points": "fp_y2", "IP": "pa_y2"})
-            pb = pb.merge(py2, on="IDfg", how="left")
-        else:
-            pb["fp_y2"] = np.nan; pb["pa_y2"] = np.nan
-        if Y3 and Y3 in pitch_by_year:
-            py3 = pitch_by_year[Y3][["IDfg", "fantasy_points"]].rename(columns={"fantasy_points": "fp_y3"})
-            pb = pb.merge(py3, on="IDfg", how="left")
-        else:
-            pb["fp_y3"] = np.nan
+pb = pitch_by_year[Y1].rename(
+    columns={"fantasy_points": "fp_y1", "IP": "pa_y1", "Team": "team_y1"})
+for n, year in (("2", Y2), ("3", Y3)):
+    prior = pitch_by_year[year][["IDfg", "fantasy_points", "IP"]].rename(
+        columns={"fantasy_points": f"fp_y{n}", "IP": f"pa_y{n}"})
+    pb = pb.merge(prior, on="IDfg", how="left")
 
-        pb = pb.merge(id_map[["key_fangraphs", "key_mlbam"]],
-                      left_on="IDfg", right_on="key_fangraphs", how="left")
-        pb["mlbam_id"] = pd.to_numeric(pb["key_mlbam"], errors="coerce")
+# Player info (birthdates + positions)
+pitch_mlbam = pb["mlbam_id"].dropna().astype(int).unique().tolist()
+# Reuse same cache (already fetched for batters if IDs overlap)
+pinfo = fetch_player_info(pitch_mlbam)
+if not pinfo.empty:
+    pb = pb.merge(pinfo, on="mlbam_id", how="left")
+else:
+    pb["birth_year"] = pb["birth_month"] = pb["birth_day"] = pb["mlb_position"] = np.nan
 
-        # Fallback: name-based Chadwick lookup for pitchers missing MLBAM ID
-        pitch_missing = pb["mlbam_id"].isna()
-        if pitch_missing.any() and "chad_name_map" in dir():
-            n_resolved = 0
-            for idx in pb[pitch_missing].index:
-                player_name = norm_name(str(pb.at[idx, "Name"]))
-                if player_name in chad_name_map:
-                    pb.at[idx, "mlbam_id"] = chad_name_map[player_name]
-                    n_resolved += 1
-            if n_resolved:
-                print(f"  Name-based Chadwick fallback: resolved MLBAM IDs for {n_resolved} pitchers.")
+# Age
+def pcalc_age(row) -> float:
+    try:
+        return round((target_date - datetime.date(
+            int(row["birth_year"]), int(row["birth_month"]), int(row["birth_day"])
+        )).days / 365.25, 1)
+    except Exception:
+        return np.nan
+pb["age"] = pb.apply(pcalc_age, axis=1)
+pb["age"] = pb["age"].fillna(pb["age"].median() if not pb["age"].isna().all() else 28)
 
-        # Player info (birthdates + positions)
-        pitch_mlbam = pb["mlbam_id"].dropna().astype(int).unique().tolist()
-        # Reuse same cache (already fetched for batters if IDs overlap)
-        pinfo = fetch_player_info(pitch_mlbam)
-        if not pinfo.empty:
-            pb = pb.merge(pinfo, on="mlbam_id", how="left")
-        else:
-            pb["birth_year"] = pb["birth_month"] = pb["birth_day"] = pb["mlb_position"] = np.nan
+# Weighted base — normalize to per-season IP rate so partial seasons
+# (injury, TJ surgery, late callup) aren't penalized vs. full seasons.
+# Starters baseline: 180 IP  |  Relievers baseline: 70 IP
+SP_IP_BASELINE = 180.0
+RP_IP_BASELINE = 70.0
+is_sp = pb["GS"] / pb["G"] >= 0.5
+pb["_ip_baseline"] = np.where(is_sp, SP_IP_BASELINE, RP_IP_BASELINE)
+pb["_league_avg"] = pb.groupby("_ip_baseline")["fp_y1"].transform("sum") \
+    / pb.groupby("_ip_baseline")["pa_y1"].transform("sum") * pb["_ip_baseline"]
+pb["WeightedBase"] = pb.apply(
+    lambda row: weighted_fp(row, row["_ip_baseline"], row["_league_avg"]), axis=1
+)
+pb = pb.dropna(subset=["WeightedBase"])
 
-        # Age
-        def pcalc_age(row) -> float:
-            try:
-                return round((target_date - datetime.date(
-                    int(row["birth_year"]), int(row["birth_month"]), int(row["birth_day"])
-                )).days / 365.25, 1)
-            except Exception:
-                return np.nan
-        pb["age"] = pb.apply(pcalc_age, axis=1)
-        pb["age"] = pb["age"].fillna(pb["age"].median() if not pb["age"].isna().all() else 28)
+# SP vs RP: use GS (games started) vs G ratio
+gs_col = "GS" if "GS" in pb.columns else None
+g_col  = "G"  if "G"  in pb.columns else None
+def assign_pitcher_pos(row) -> str:
+    # Only trust explicit SP/RP from MLB API; 'P' is too generic
+    mlb = str(row.get("mlb_position", "") or "").strip()
+    if mlb in ("SP", "RP"):
+        return mlb
+    # Use GS/G ratio from actual stats
+    if gs_col and g_col:
+        gs = row.get(gs_col, 0) or 0
+        g  = row.get(g_col, 1) or 1
+        return "SP" if (gs / max(g, 1)) >= 0.5 else "RP"
+    return "SP"
+pb["Position"] = pb.apply(assign_pitcher_pos, axis=1)
 
-        # Weighted base — normalize to per-season IP rate so partial seasons
-        # (injury, TJ surgery, late callup) aren't penalized vs. full seasons.
-        # Starters baseline: 180 IP  |  Relievers baseline: 70 IP
-        SP_IP_BASELINE = 180.0
-        RP_IP_BASELINE = 70.0
-        if "GS" in pb.columns and "G" in pb.columns:
-            is_sp = (pb["GS"].fillna(0) / pb["G"].replace(0, np.nan).fillna(1)) >= 0.5
-            pb["_ip_baseline"] = np.where(is_sp, SP_IP_BASELINE, RP_IP_BASELINE)
-        else:
-            pb["_ip_baseline"] = SP_IP_BASELINE  # fallback
-        pb["WeightedBase"] = pb.apply(
-            lambda row: weighted_fp(row, pa_baseline=row["_ip_baseline"]), axis=1
-        )
-        pb = pb.drop(columns=["_ip_baseline"])
-        pb = pb.dropna(subset=["WeightedBase"])
+# Modifiers — pitchers use inverse park factor (pitcher-friendly park = better)
+pb["AgeMod"] = (1 + ((28 - pb["age"]) * 0.006)).clip(0.90, 1.10)
+pb["team_norm"] = pb["team_y1"].apply(normalize_team)
+pb["ParkFactor"] = pb["team_norm"].map(PARK_FACTORS).apply(
+    lambda x: 2.0 - x if pd.notna(x) else 1.0)  # invert: COL 1.15 → 0.85 for pitchers
+pb["proj_pa"] = pb["pa_y1"]  # projected IP
+pb["PlayingTimeMod"] = pb["proj_pa"] / pb["_ip_baseline"]
+pb["xwOBA_Adjustment"] = 0.0
+pb["SpeedBonus"] = 0.0
 
-        # SP vs RP: use GS (games started) vs G ratio
-        gs_col = "GS" if "GS" in pb.columns else None
-        g_col  = "G"  if "G"  in pb.columns else None
-        def assign_pitcher_pos(row) -> str:
-            # Only trust explicit SP/RP from MLB API; 'P' is too generic
-            mlb = str(row.get("mlb_position", "") or "").strip()
-            if mlb in ("SP", "RP"):
-                return mlb
-            # Use GS/G ratio from actual stats
-            if gs_col and g_col:
-                gs = row.get(gs_col, 0) or 0
-                g  = row.get(g_col, 1) or 1
-                return "SP" if (gs / max(g, 1)) >= 0.5 else "RP"
-            return "SP"
-        pb["Position"] = pb.apply(assign_pitcher_pos, axis=1)
+pb["ProjectedFP"] = (
+    pb["WeightedBase"] * pb["AgeMod"] * pb["ParkFactor"] * pb["PlayingTimeMod"])
+pb["FP_MostRecentYear"] = pb["fp_y1"].fillna(0)
+pb["Projection_vs_MostRecent"] = (
+    (pb["ProjectedFP"] - pb["FP_MostRecentYear"])
+    / pb["FP_MostRecentYear"].replace(0, np.nan) * 100).round(1)
+pb["Percentile"] = 0.0  # recalculated after merge
 
-        # Modifiers — pitchers use inverse park factor (pitcher-friendly park = better)
-        pb["AgeMod"] = (1 + ((28 - pb["age"]) * 0.006)).clip(0.90, 1.10)
-        pb["team_norm"] = pb["team_y1"].apply(normalize_team)
-        pb["ParkFactor"] = pb["team_norm"].map(PARK_FACTORS).apply(
-            lambda x: 2.0 - x if pd.notna(x) else 1.0)  # invert: COL 1.15 → 0.85 for pitchers
-        pb["proj_pa"] = pb["IDfg"].map(proj_pa_map).fillna(pb["pa_y1"].clip(upper=250))
-        pb["PlayingTimeMod"] = (pb["proj_pa"] / 180.0).clip(lower=0, upper=1.6)
-        pb["xwOBA_Adjustment"] = 0.0
-        pb["SpeedBonus"] = 0.0
+print(f"  {len(pb):,} pitchers projected.")
 
-        pb["ProjectedFP"] = (
-            pb["WeightedBase"] * pb["AgeMod"] * pb["ParkFactor"] * pb["PlayingTimeMod"])
-        pb["FP_MostRecentYear"] = pb["fp_y1"].fillna(0)
-        pb["Projection_vs_MostRecent"] = (
-            (pb["ProjectedFP"] - pb["FP_MostRecentYear"])
-            / pb["FP_MostRecentYear"].replace(0, np.nan) * 100).round(1)
-        pb["Percentile"] = 0.0  # recalculated after merge
-
-        print(f"  {len(pb):,} pitchers projected.")
-
-        # Merge with batter projections
-        shared = ["Name", "mlbam_id", "Position", "team_y1", "age", "proj_pa",
-                  "WeightedBase", "AgeMod", "ParkFactor", "PlayingTimeMod",
-                  "xwOBA_Adjustment", "SpeedBonus", "ProjectedFP",
-                  "FP_MostRecentYear", "Projection_vs_MostRecent", "Percentile"]
-        pb_out = pb[[c for c in shared if c in pb.columns]].copy()
-        base   = pd.concat([base[shared], pb_out], ignore_index=True)
-        base   = base.sort_values("ProjectedFP", ascending=False).reset_index(drop=True)
-        base["Percentile"] = (base["ProjectedFP"].rank(pct=True) * 100).round(1)
-        print(f"  Combined total: {len(base):,} players.\n")
-    else:
-        print("  No pitcher data available — skipping pitcher projections.\n")
-except Exception as exc:
-    print(f"  Pitcher projections failed: {exc} — continuing with batters only.\n")
+# Merge with batter projections
+shared = ["Name", "mlbam_id", "Position", "team_y1", "age", "proj_pa",
+          "WeightedBase", "AgeMod", "ParkFactor", "PlayingTimeMod",
+          "xwOBA_Adjustment", "SpeedBonus", "ProjectedFP",
+          "FP_MostRecentYear", "Projection_vs_MostRecent", "Percentile"]
+pb_out = pb[[c for c in shared if c in pb.columns]].copy()
+base   = pd.concat([base[shared], pb_out], ignore_index=True)
+base   = base.sort_values("ProjectedFP", ascending=False).reset_index(drop=True)
+base["Percentile"] = (base["ProjectedFP"].rank(pct=True) * 100).round(1)
+print(f"  Combined total: {len(base):,} players.\n")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1010,9 +797,7 @@ except Exception as exc:
 
 print("─── Step 12: Writing output files ───────────────────────────────")
 
-# Suffix if we had to fall back to older data
-year_suffix = f"_based_on_{Y1}" if Y1 != HISTORICAL_YEARS[0] else ""
-base_name   = f"fantasy_projections_{TARGET_SEASON}{year_suffix}"
+base_name = f"fantasy_projections_{TARGET_SEASON}"
 
 output_cols = {
     "Name":                    "Player Name",
@@ -1042,6 +827,23 @@ for col in ["WeightedBase", "AgeMod", "ParkFactor", "PlayingTimeMod",
 main_path = SCRIPT_DIR / f"{base_name}.csv"
 out.to_csv(main_path, index=False)
 print(f"  Main CSV:    {main_path.name}  ({len(out):,} rows)")
+
+# Same projections as JSON — read by lib/data-processor.ts for keeper suggestions.
+json_path = SCRIPT_DIR.parent / "data" / "projections" / f"{TARGET_SEASON}.json"
+players = [
+    {
+        "playerName":  row["Player Name"],
+        "mlbamId":     int(row["MLBAM ID"]),
+        "position":    row["Position"],
+        "team":        row["Team"],
+        "age":         row["Age"],
+        "projectedFP": row["ProjectedFP"],
+        "percentile":  row["Percentile"],
+    }
+    for row in out.to_dict("records")
+]
+json_path.write_text(json.dumps({"players": players}, indent=2, ensure_ascii=False) + "\n")
+print(f"  Site JSON:   data/projections/{json_path.name}")
 
 
 # ─── Flags CSV ────────────────────────────────────────────────────────────────
@@ -1088,7 +890,7 @@ if "fp_y2" in base.columns:
 if flag_frames:
     flags_df = (pd.concat(flag_frames, ignore_index=True)
                   .sort_values("ProjectedFP", ascending=False))
-    flags_path = SCRIPT_DIR / f"projection_flags_{TARGET_SEASON}{year_suffix}.csv"
+    flags_path = SCRIPT_DIR / f"projection_flags_{TARGET_SEASON}.csv"
     flags_df.to_csv(flags_path, index=False)
     print(f"  Flags CSV:   {flags_path.name}  ({len(flags_df):,} entries)")
 
@@ -1109,8 +911,8 @@ declines = (
     .head(20)
 )
 
-bo_path = SCRIPT_DIR / f"breakout_candidates_{TARGET_SEASON}{year_suffix}.csv"
-dc_path = SCRIPT_DIR / f"decline_risks_{TARGET_SEASON}{year_suffix}.csv"
+bo_path = SCRIPT_DIR / f"breakout_candidates_{TARGET_SEASON}.csv"
+dc_path = SCRIPT_DIR / f"decline_risks_{TARGET_SEASON}.csv"
 
 breakouts[["Name", "age", "xwOBA_Adjustment", "ProjectedFP"]].to_csv(bo_path, index=False)
 declines[ ["Name", "age", "xwOBA_Adjustment", "ProjectedFP"]].to_csv(dc_path, index=False)
@@ -1153,7 +955,7 @@ try:
     ax.legend(fontsize=9)
     ax.grid(True, alpha=0.2)
 
-    scatter_path = SCRIPT_DIR / f"projection_scatter_{TARGET_SEASON}{year_suffix}.png"
+    scatter_path = SCRIPT_DIR / f"projection_scatter_{TARGET_SEASON}.png"
     plt.savefig(scatter_path, dpi=150, bbox_inches="tight")
     plt.close()
     print(f"  Scatter:     {scatter_path.name}")
@@ -1218,7 +1020,7 @@ print(f"  {icon}  {len(old)} veterans (>32): "
 
 # Data source summary
 print(f"\nData sources confirmed:")
-print(f"  Batting stats:    {', '.join(str(y) for y in data_available_years)}")
+print(f"  Batting stats:    {', '.join(str(y) for y in HISTORICAL_YEARS)}")
 print(f"  xwOBA data:       {', '.join(str(y) for y in xwoba_by_year) or 'None'}")
 print(f"  Sprint speed:     {Y1 if speed_df is not None else 'Not available'}")
 print(f"  Playing time:     {'Steamer projections' if not using_pt_fallback else f'{Y1} actual PA (fallback)'}")

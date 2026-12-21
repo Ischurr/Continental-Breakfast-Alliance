@@ -2,7 +2,7 @@
 Data ingestion layer for EROSP.
 
 Fetches and caches:
-  - FanGraphs batting + pitching stats (pybaseball)
+  - Season batting + pitching stats (MLB Stats API, see mlb_stats.py)
   - Statcast xwOBA and sprint speed (pybaseball)
   - MLB schedule for the rest of season (python-mlb-statsapi)
   - ESPN fantasy roster + free agent data (local JSON files)
@@ -25,6 +25,7 @@ from .config import (
     PARK_FACTORS, TEAM_NORMALIZE, MLB_TEAM_ID_TO_ABBREV,
     FULL_SEASON_GAMES,
 )
+from .mlb_stats import fetch_season_stats
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -59,14 +60,24 @@ def _retry(func, *args, retries: int = 3, delay: float = 3.0, label: str = "", *
 
 
 def _cached_df(cache_path: Path, fetch_func, *args, label: str = "", **kwargs) -> Optional[pd.DataFrame]:
-    """Load DataFrame from CSV cache; fetch and cache if missing."""
+    """Load DataFrame from CSV cache; fetch and cache if missing.
+
+    Files for the current calendar year are still changing, so a copy older than
+    a day is refetched (and only reused if that fetch fails).
+    """
+    in_progress = str(datetime.date.today().year) in cache_path.stem
     if cache_path.exists():
-        print(f"    Cache hit  → {cache_path.name}")
-        return pd.read_csv(cache_path, low_memory=False)
+        age_hours = (time.time() - cache_path.stat().st_mtime) / 3600
+        if not in_progress or age_hours < 20:
+            print(f"    Cache hit  → {cache_path.name}")
+            return pd.read_csv(cache_path, low_memory=False)
     print(f"    Fetching   → {cache_path.name}")
     df = _retry(fetch_func, *args, label=label, **kwargs)
     if df is not None and not df.empty:
         df.to_csv(cache_path, index=False)
+    elif cache_path.exists():
+        print(f"    Refresh failed — reusing older {cache_path.name}")
+        return pd.read_csv(cache_path, low_memory=False)
     return df
 
 
@@ -164,19 +175,33 @@ def fetch_player_info(mlbam_ids: List[int]) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Batting stats (FanGraphs via pybaseball)
+# Batting stats (MLB Stats API)
 # ---------------------------------------------------------------------------
+
+def _mlbam_to_fangraphs() -> Dict[int, int]:
+    cached = pd.read_csv(CACHE_DIR / "chadwick_register.csv", low_memory=False)
+    ids = cached[["key_mlbam", "key_fangraphs"]].apply(pd.to_numeric, errors="coerce").dropna()
+    ids = ids[ids["key_fangraphs"] > 0].astype(int)
+    return dict(zip(ids["key_mlbam"], ids["key_fangraphs"]))
+
+
+def season_id_map(*stats_by_year: Dict[int, pd.DataFrame]) -> Dict[int, int]:
+    """IDfg → MLBAM ID for every player in the given stats, including synthetic IDs."""
+    return {
+        int(fgid): int(mlbam)
+        for by_year in stats_by_year
+        for df in by_year.values()
+        for fgid, mlbam in zip(df["IDfg"], df["mlbam_id"])
+    }
+
 
 def fetch_batting_stats(years: List[int], min_pa: int = 100) -> Dict[int, pd.DataFrame]:
     """Return dict of year → DataFrame with batting stats and per-PA rates."""
-    from pybaseball import batting_stats
-
+    mlbam_to_fg = _mlbam_to_fangraphs()
     result: Dict[int, pd.DataFrame] = {}
     for year in years:
-        cache_path = CACHE_DIR / f"batting_stats_{year}.csv"
-        df = _cached_df(cache_path, batting_stats, year, qual=min_pa,
-                        label=f"batting_stats({year})")
-        if df is None or df.empty:
+        df = fetch_season_stats(year, "hitting", mlbam_to_fg)
+        if df.empty:
             print(f"    WARNING: No batting data for {year}.")
             continue
 
@@ -267,14 +292,11 @@ def fetch_batting_stats(years: List[int], min_pa: int = 100) -> Dict[int, pd.Dat
 
 def fetch_pitching_stats(years: List[int], min_ip: int = 20) -> Dict[int, pd.DataFrame]:
     """Return dict of year → DataFrame with pitching stats and per-IP rates."""
-    from pybaseball import pitching_stats
-
+    mlbam_to_fg = _mlbam_to_fangraphs()
     result: Dict[int, pd.DataFrame] = {}
     for year in years:
-        cache_path = CACHE_DIR / f"pitching_stats_{year}.csv"
-        df = _cached_df(cache_path, pitching_stats, year, qual=min_ip,
-                        label=f"pitching_stats({year})")
-        if df is None or df.empty:
+        df = fetch_season_stats(year, "pitching", mlbam_to_fg)
+        if df.empty:
             print(f"    WARNING: No pitching data for {year}.")
             continue
 
@@ -356,86 +378,6 @@ def fetch_pitching_stats(years: List[int], min_ip: int = 20) -> Dict[int, pd.Dat
         print(f"    Pitching {year}: {len(df):,} pitchers.")
 
     return result
-
-
-def _parse_baseball_ip(ip_str) -> float:
-    """Convert baseball IP notation ('47.1' = 47⅓ IP) to decimal innings."""
-    try:
-        s = str(ip_str)
-        if "." in s:
-            whole, frac = s.split(".", 1)
-            return float(whole) + int(frac) / 3.0
-        return float(s)
-    except (ValueError, TypeError):
-        return 0.0
-
-
-def fetch_mlb_ytd_pitcher_gs(season: int, mlbam_to_fg: Dict[int, int]) -> pd.DataFrame:
-    """Fallback: fetch pitcher YTD stats from MLB Stats API when FanGraphs 403s.
-
-    Returns a DataFrame with IDfg, GS, G, IP, and rate columns compatible with
-    the pitching_by_year dict used by Fix H (start pace anchor) and Fix K (RP anchor).
-    """
-    import requests
-    url = (
-        f"https://statsapi.mlb.com/api/v1/stats?stats=season&group=pitching"
-        f"&season={season}&sportId=1&gameType=R&playerPool=All&limit=2000"
-    )
-    try:
-        resp = requests.get(url, timeout=15)
-        resp.raise_for_status()
-        splits = resp.json().get("stats", [{}])[0].get("splits", [])
-    except Exception as exc:
-        print(f"    WARNING: MLB Stats API pitcher GS fallback failed: {exc}")
-        return pd.DataFrame()
-
-    rows = []
-    for s in splits:
-        mlbam_id = s.get("player", {}).get("id")
-        fgid = mlbam_to_fg.get(mlbam_id)
-        if not fgid:
-            continue
-        stat = s.get("stat", {})
-        g   = int(stat.get("gamesPlayed", 0))
-        gs  = int(stat.get("gamesStarted", 0))
-        ip  = _parse_baseball_ip(stat.get("inningsPitched", "0"))
-        k   = int(stat.get("strikeOuts", 0))
-        bb  = int(stat.get("baseOnBalls", 0))
-        h   = int(stat.get("hits", 0))
-        er  = int(stat.get("earnedRuns", 0))
-        sv  = int(stat.get("saves", 0))
-        hld = int(stat.get("holds", 0))
-        w   = int(stat.get("wins", 0))
-        ip_safe = max(ip, 0.01)
-        g_safe  = max(g, 1)
-        gs_safe = max(gs, 1)
-        rows.append({
-            "IDfg":       fgid,
-            "G":          g,
-            "GS":         gs,
-            "IP":         round(ip, 2),
-            "k_per_ip":   round(k / ip_safe, 4),
-            "bb_per_ip":  round(bb / ip_safe, 4),
-            "h_per_ip":   round(h / ip_safe, 4),
-            "er_per_ip":  round(er / ip_safe, 4),
-            "sv_per_g":   round(sv / g_safe, 4),
-            "hd_per_g":   round(hld / g_safe, 4),
-            "sp_ratio":   round(gs / g_safe, 4),
-            "role":       "SP" if gs / g_safe >= 0.5 else "RP",
-            "ip_per_gs":  round(ip / gs_safe, 4) if gs > 0 else 0.0,
-            "w_per_gs":   round(w / gs_safe, 4) if gs > 0 else 0.0,
-            "qs_per_gs":  0.0,
-            "year":       season,
-            "team_norm":  "",
-        })
-
-    if not rows:
-        print(f"    WARNING: MLB Stats API returned no pitcher data for {season}.")
-        return pd.DataFrame()
-
-    df = pd.DataFrame(rows)
-    print(f"    Fix L: MLB Stats API fallback — {len(df):,} pitchers with {season} YTD data.")
-    return df
 
 
 # ---------------------------------------------------------------------------
