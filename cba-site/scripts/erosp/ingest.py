@@ -195,6 +195,19 @@ def season_id_map(*stats_by_year: Dict[int, pd.DataFrame]) -> Dict[int, int]:
     }
 
 
+def recent_name_map(years: List[int], *stats_by_year: Dict[int, pd.DataFrame]) -> Dict[str, int]:
+    """Normalized name → MLBAM ID for names only one player used in `years`."""
+    from .talent import _norm_player_name
+
+    ids: Dict[str, set] = {}
+    for by_year in stats_by_year:
+        for year in years:
+            if year in by_year:
+                for name, mlbam in zip(by_year[year]["Name"], by_year[year]["mlbam_id"]):
+                    ids.setdefault(_norm_player_name(name), set()).add(int(mlbam))
+    return {name: next(iter(found)) for name, found in ids.items() if len(found) == 1}
+
+
 def fetch_batting_stats(years: List[int], min_pa: int = 100) -> Dict[int, pd.DataFrame]:
     """Return dict of year → DataFrame with batting stats and per-PA rates."""
     mlbam_to_fg = _mlbam_to_fangraphs()

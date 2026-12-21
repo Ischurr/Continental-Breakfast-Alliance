@@ -49,7 +49,7 @@ from erosp.config import (
 )
 from erosp.ingest import (
     fetch_id_map, fetch_player_info,
-    fetch_batting_stats, fetch_pitching_stats, season_id_map,
+    fetch_batting_stats, fetch_pitching_stats, season_id_map, recent_name_map,
     fetch_statcast_xwoba, fetch_sprint_speed,
     fetch_schedule_summary,
     fetch_injured_players,
@@ -152,6 +152,9 @@ if SEASON_STARTED:
 pitcher_extra = fetch_pitching_stats(PITCHER_EXTRA_YEARS, min_ip=20)
 pitching_by_year.update(pitcher_extra)
 fg_to_mlbam.update(season_id_map(batting_by_year, pitching_by_year))
+# Chadwick skips names shared with a retired player (Bobby Witt, Fernando Tatis) and
+# lacks recent debuts, so names of players in the last two seasons take priority.
+name_to_mlbam.update(recent_name_map([Y2, Y1], batting_by_year, pitching_by_year))
 extra_rows = sum(len(v) for v in pitcher_extra.values())
 print(f"  Extra pitcher years ({Y4}, {Y5}): {extra_rows:,} entries fetched.")
 print()
@@ -315,7 +318,8 @@ try:
         "?type=steamer&stats=bat&pos=all&team=0&players=0&lg=all"
     )
     resp = requests.get(steamer_url, timeout=12,
-                        headers={"User-Agent": "Mozilla/5.0"})
+                        headers={"User-Agent": "Mozilla/5.0 (compatible; FantasyProjections/1.0)"})
+    resp.raise_for_status()
     if resp.status_code == 200:
         proj_data = resp.json()
         if proj_data and isinstance(proj_data, list) and len(proj_data) > 50:
@@ -336,7 +340,8 @@ try:
         "?type=steamer&stats=pit&pos=all&team=0&players=0&lg=all"
     )
     resp_pit = _requests.get(steamer_pit_url, timeout=12,
-                             headers={"User-Agent": "Mozilla/5.0"})
+                             headers={"User-Agent": "Mozilla/5.0 (compatible; FantasyProjections/1.0)"})
+    resp_pit.raise_for_status()
     if resp_pit.status_code == 200:
         pit_data = resp_pit.json()
         if pit_data and isinstance(pit_data, list) and len(pit_data) > 50:
